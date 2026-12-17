@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # DroidAdbDoctor CLI (dad.sh)
-# Version: 1.0.0 | Build: 1
+# Version: 1.0.1 | Build: 2
 # Purpose: Open-source Mac Terminal tool for ADB pairing, connecting, and
 #          diagnosing AOSP multi-user, ManagedProvisioning, OEM clone slots,
 #          and device-policy readiness across Android brands.
@@ -10,8 +10,8 @@
 set -euo pipefail
 
 APP_NAME="DroidAdbDoctor CLI"
-VERSION_NAME="1.0.0"
-BUILD_NUM="1"
+VERSION_NAME="1.0.1"
+BUILD_NUM="2"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 find_adb() {
@@ -75,17 +75,46 @@ resolve_serial() {
         fi
         return 0
     fi
-    local lines count
-    lines="$("$ADB_BIN" devices | awk 'NR>1 && $2=="device" {print $1}')"
-    count="$(printf "%s\n" "$lines" | awk 'NF{c++} END{print c+0}')"
+    local lines
+    lines="$("$ADB_BIN" devices 2>/dev/null | tr -d '\r' | awk 'NR>1 && $2=="device" {print $1}')"
+
+    local serial_list=()
+    local s
+    while IFS= read -r s; do
+        [ -n "$s" ] && serial_list+=("$s")
+    done <<EOF
+$lines
+EOF
+
+    local count="${#serial_list[@]}"
     if [ "$count" -eq 0 ]; then
         fail "No authorized Android device connected. Run '$0 devices' or '$0 connect <IP:PORT>'."
         exit 1
     elif [ "$count" -eq 1 ]; then
-        TARGET_SERIAL="$(printf "%s\n" "$lines" | awk 'NF{print $1; exit}')"
+        TARGET_SERIAL="${serial_list[0]}"
     else
-        warn "Multiple authorized devices connected. Pass --serial <DEVICE_ID>:"
-        "$ADB_BIN" devices
+        warn "Multiple authorized devices connected ($count):"
+        local i idx=1 model
+        for i in "${!serial_list[@]}"; do
+            s="${serial_list[$i]}"
+            model="$("$ADB_BIN" -s "$s" shell getprop ro.product.model </dev/null 2>/dev/null | tr -d '\r' || true)"
+            [ -z "$model" ] && model="Unknown"
+            printf "  [%d] %s (%s)\n" "$idx" "$s" "$model"
+            idx=$((idx + 1))
+        done
+        echo ""
+        if [ -t 0 ]; then
+            printf "Select target device [1-%d] (or press Enter to exit): " "$count"
+            local pick=""
+            read -r pick || true
+            if printf "%s" "$pick" | grep -Eq '^[0-9]+$' && [ "$pick" -ge 1 ] && [ "$pick" -le "$count" ]; then
+                TARGET_SERIAL="${serial_list[$((pick - 1))]}"
+                ok "Selected target: $TARGET_SERIAL"
+                return 0
+            fi
+        fi
+        echo "Re-run with --serial <DEVICE_ID>, for example:"
+        echo "  $0 --serial ${serial_list[0]} check"
         exit 1
     fi
 }
@@ -363,9 +392,37 @@ Commands:
 EOF
 }
 
-if [ "${1:-}" = "--serial" ] || [ "${1:-}" = "-s" ]; then
-    TARGET_SERIAL="${2:-}"; shift 2
+CLI_ARGS=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --serial|-s)
+            if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                fail "Missing value after $1"
+                exit 1
+            fi
+            TARGET_SERIAL="$2"
+            shift 2
+            ;;
+        --serial=*)
+            TARGET_SERIAL="${1#--serial=}"
+            if [ -z "$TARGET_SERIAL" ]; then
+                fail "Missing value after --serial="
+                exit 1
+            fi
+            shift
+            ;;
+        *)
+            CLI_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+if [ "${#CLI_ARGS[@]}" -gt 0 ]; then
+    set -- "${CLI_ARGS[@]}"
+else
+    set --
 fi
+
 SUBCMD="${1:-help}"; shift || true
 case "$SUBCMD" in
     devices) cmd_devices "$@" ;;
