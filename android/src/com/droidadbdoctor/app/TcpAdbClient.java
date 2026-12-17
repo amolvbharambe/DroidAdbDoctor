@@ -40,11 +40,25 @@ public final class TcpAdbClient {
             final OutputStream os = socket.getOutputStream();
 
             AdbProtocol.Transport t = new AdbProtocol.Transport() {
-                @Override public void write(byte[] frame) throws IOException { os.write(frame); os.flush(); }
-                @Override public void readFully(byte[] buf, int off, int len, int readTimeoutMs) throws IOException {
+                @Override
+                public void writePacket(byte[] header24, byte[] payload) throws IOException {
+                    if (payload == null || payload.length == 0) {
+                        os.write(header24);
+                    } else {
+                        byte[] combined = new byte[header24.length + payload.length];
+                        System.arraycopy(header24, 0, combined, 0, header24.length);
+                        System.arraycopy(payload, 0, combined, header24.length, payload.length);
+                        os.write(combined);
+                    }
+                    os.flush();
+                }
+
+                @Override
+                public void readFully(byte[] buf, int off, int len, int readTimeoutMs) throws IOException {
                     socket.setSoTimeout(Math.max(3000, readTimeoutMs));
                     dis.readFully(buf, off, len);
                 }
+
                 @Override public void close() { try { socket.close(); } catch (Throwable ignored) {} }
                 @Override public String endpointLabel() { return endpoint; }
             };

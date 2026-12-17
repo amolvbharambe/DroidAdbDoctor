@@ -14,10 +14,12 @@ import android.os.Build;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
  * Pure-Java USB-C OTG ADB Host client using Android UsbManager bulkTransfer.
+ * Uses separate 24-byte header and <=16KB payload transfers + ZLP required by Linux USB FunctionFS (adbd).
  */
 public final class UsbAdbClient {
 
@@ -25,6 +27,7 @@ public final class UsbAdbClient {
     private static final int ADB_CLASS = 255;
     private static final int ADB_SUBCLASS = 66;
     private static final int ADB_PROTOCOL = 1;
+    private static final int MAX_USBFS_BUFFER = 16384;
 
     private UsbAdbClient() {}
 
@@ -44,8 +47,36 @@ public final class UsbAdbClient {
         public String displayLabel() {
             String prod = device.getProductName();
             if (prod == null || prod.trim().isEmpty()) prod = "Android USB Device";
-            return prod + " (" + device.getDeviceName() + ")";
+            return prod + String.format(Locale.US, " (%04x:%04x)", device.getVendorId(), device.getProductId());
         }
+    }
+
+    public static String describeUsbBus(Context ctx) {
+        UsbManager mgr = (UsbManager) ctx.getSystemService(Context.USB_SERVICE);
+        if (mgr == null) return "USB Host service unavailable on this device.";
+        Map<String, UsbDevice> devs = mgr.getDeviceList();
+        if (devs == null || devs.isEmpty()) {
+            return "USB-C OTG: 0 USB devices detected.\n"
+                    + "• Check 1: Use a data USB-C cable (not charge-only).\n"
+                    + "• Check 2: Enable Settings -> OTG connection if your phone has an OTG switch.\n"
+                    + "• Check 3: Tap phone USB notification -> set 'USB controlled by: This device'.";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (UsbDevice d : devs.values()) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(String.format(Locale.US, "Detected %04x:%04x (%s) — interfaces: ",
+                    d.getVendorId(), d.getProductId(),
+                    d.getProductName() != null ? d.getProductName() : "USB"));
+            for (int i = 0; i < d.getInterfaceCount(); i++) {
+                UsbInterface intf = d.getInterface(i);
+                if (i > 0) sb.append(", ");
+                sb.append(intf.getInterfaceClass()).append("/")
+                        .append(intf.getInterfaceSubclass()).append("/")
+                        .append(intf.getInterfaceProtocol());
+            }
+        }
+        sb.append("\nNo ADB interface (255/66/1) found — enable 'USB debugging' on the TARGET phone.");
+        return sb.toString();
     }
 
     public static List<UsbAdbTarget> findAdbTargets(Context ctx) {
@@ -107,7 +138,7 @@ public final class UsbAdbClient {
         final UsbDeviceConnection conn = mgr.openDevice(target.device);
         if (conn == null) {
             return new AdbProtocol.ExecResult(false, false, target.displayLabel(), 0, null,
-                    "Failed to open USB connection.");
+                    "Failed to open USB connection (check OTG cable & USB role).");
         }
         if (!conn.claimInterface(target.adbInterface, true)) {
             conn.close();
@@ -115,27 +146,38 @@ public final class UsbAdbClient {
                     "Could not claim USB ADB interface.");
         }
 
-        final byte[] readCache = new byte[64 * 1024];
+        final byte[] readCache = new byte[MAX_USBFS_BUFFER];
         final int[] cachePos = new int[]{0, 0};
+        final int maxOutPacket = Math.max(64, target.epOut.getMaxPacketSize());
 
         AdbProtocol.Transport transport = new AdbProtocol.Transport() {
             @Override
-            public void write(byte[] frame) throws IOException {
-                int off = 0;
-                int chunkMax = Math.max(512, target.epOut.getMaxPacketSize() * 16);
-                while (off < frame.length) {
-                    int n = Math.min(chunkMax, frame.length - off);
-                    byte[] slice = (off == 0 && n == frame.length) ? frame : java.util.Arrays.copyOfRange(frame, off, off + n);
-                    int sent = conn.bulkTransfer(target.epOut, slice, slice.length, 5000);
-                    if (sent <= 0) throw new IOException("USB bulk write failed (" + sent + ")");
-                    off += sent;
+            public void writePacket(byte[] header24, byte[] payload) throws IOException {
+                int hdrSent = conn.bulkTransfer(target.epOut, header24, header24.length, 5000);
+                if (hdrSent != header24.length) {
+                    throw new IOException("USB header bulk write failed (" + hdrSent + "/" + header24.length + ")");
+                }
+                if (payload != null && payload.length > 0) {
+                    int off = 0;
+                    while (off < payload.length) {
+                        int n = Math.min(MAX_USBFS_BUFFER, payload.length - off);
+                        byte[] slice = (off == 0 && n == payload.length)
+                                ? payload
+                                : java.util.Arrays.copyOfRange(payload, off, off + n);
+                        int sent = conn.bulkTransfer(target.epOut, slice, slice.length, 5000);
+                        if (sent <= 0) throw new IOException("USB payload bulk write failed (" + sent + ")");
+                        off += sent;
+                    }
+                    if (payload.length % maxOutPacket == 0) {
+                        conn.bulkTransfer(target.epOut, new byte[0], 0, 2000);
+                    }
                 }
             }
 
             @Override
             public void readFully(byte[] buf, int offset, int len, int readTimeoutMs) throws IOException {
                 int got = 0;
-                long deadline = System.currentTimeMillis() + Math.max(3000, readTimeoutMs);
+                long deadline = System.currentTimeMillis() + Math.max(4000, readTimeoutMs);
                 while (got < len) {
                     if (cachePos[0] < cachePos[1]) {
                         int copy = Math.min(cachePos[1] - cachePos[0], len - got);
@@ -144,10 +186,18 @@ public final class UsbAdbClient {
                         got += copy;
                         continue;
                     }
-                    int remainMs = (int) Math.max(500, deadline - System.currentTimeMillis());
-                    if (System.currentTimeMillis() >= deadline) throw new IOException("USB ADB read timeout");
-                    int n = conn.bulkTransfer(target.epIn, readCache, readCache.length, remainMs);
-                    if (n < 0) throw new IOException("USB ADB read error/timeout (" + n + ")");
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 0) throw new IOException("USB ADB read timeout");
+                    int n = conn.bulkTransfer(target.epIn, readCache, readCache.length, (int) Math.min(remain, 8000L));
+                    if (n < 0) {
+                        if (System.currentTimeMillis() >= deadline) throw new IOException("USB ADB read timeout (" + n + ")");
+                        try { Thread.sleep(15); } catch (InterruptedException ignored) {}
+                        continue;
+                    }
+                    if (n == 0) {
+                        try { Thread.sleep(5); } catch (InterruptedException ignored) {}
+                        continue;
+                    }
                     cachePos[0] = 0;
                     cachePos[1] = n;
                 }

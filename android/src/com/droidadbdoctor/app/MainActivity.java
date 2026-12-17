@@ -86,6 +86,19 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        scanUsbTargets(false);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        scanUsbTargets(true);
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         try { unregisterReceiver(usbReceiver); } catch (Throwable ignored) {}
@@ -218,7 +231,7 @@ public class MainActivity extends Activity {
         List<UsbAdbClient.UsbAdbTarget> list = UsbAdbClient.findAdbTargets(this);
         if (list.isEmpty()) {
             currentUsbTarget = null;
-            tvUsbStatus.setText("USB-C OTG: No ADB device detected. Plug OTG cable and enable USB debugging on target phone.");
+            tvUsbStatus.setText(UsbAdbClient.describeUsbBus(this));
             return;
         }
         currentUsbTarget = list.get(0);
@@ -229,6 +242,8 @@ public class MainActivity extends Activity {
             return;
         }
         tvUsbStatus.setText("USB-C OTG Ready: " + currentUsbTarget.displayLabel()
+                + " [epOut=" + currentUsbTarget.epOut.getMaxPacketSize()
+                + ", epIn=" + currentUsbTarget.epIn.getMaxPacketSize() + "]"
                 + (perm ? " (USB Permission OK)" : " (Tap 'Scan / Auth USB' to grant permission)"));
     }
 

@@ -25,6 +25,7 @@ import javax.crypto.Cipher;
 
 /**
  * Shared pure-Java ADB framing + RSA-2048 auth protocol used by TCP and USB-C OTG transports.
+ * Supports separate header/payload writes required by Linux USB FunctionFS (adbd USB transport).
  */
 public final class AdbProtocol {
 
@@ -39,7 +40,7 @@ public final class AdbProtocol {
     private static final int AUTH_SIGNATURE = 2;
     private static final int AUTH_RSAPUBLICKEY = 3;
     private static final int ADB_VERSION = 0x01000001;
-    private static final int MAX_DATA = 1024 * 1024;
+    private static final int MAX_DATA = 256 * 1024;
     private static final int MAX_PACKET = 4 * 1024 * 1024;
     private static final int RSANUMWORDS = 64;
 
@@ -57,7 +58,7 @@ public final class AdbProtocol {
     private AdbProtocol() {}
 
     public interface Transport {
-        void write(byte[] frame) throws IOException;
+        void writePacket(byte[] header24, byte[] payload) throws IOException;
         void readFully(byte[] buf, int offset, int len, int timeoutMs) throws IOException;
         void close();
         String endpointLabel();
@@ -88,24 +89,30 @@ public final class AdbProtocol {
     public static ExecResult executeService(Context ctx, Transport transport, String serviceCmd, boolean allowPrompt, int timeoutMs) {
         long t0 = System.currentTimeMillis();
         boolean sentPubKey = false;
+        String stage = "CNXN";
         try {
             KeyPair kp = loadOrCreateKeyPair(ctx);
-            writePacket(transport, A_CNXN, ADB_VERSION, MAX_DATA, "host::\0".getBytes(StandardCharsets.UTF_8));
+            sendFrame(transport, A_CNXN, ADB_VERSION, MAX_DATA, "host::\0".getBytes(StandardCharsets.UTF_8));
             AdbPacket reply = readPacket(transport, allowPrompt ? Math.max(timeoutMs, 15000) : timeoutMs);
 
-            if (reply.command == A_AUTH && reply.arg0 == AUTH_TOKEN) {
-                byte[] sig = signToken(kp.getPrivate(), reply.payload);
-                writePacket(transport, A_AUTH, AUTH_SIGNATURE, 0, sig);
-                reply = readPacket(transport, timeoutMs);
-                if (reply.command == A_AUTH) {
+            int authRounds = 0;
+            while (reply.command == A_AUTH && reply.arg0 == AUTH_TOKEN && authRounds < 3) {
+                authRounds++;
+                if (authRounds == 1) {
+                    stage = "AUTH_SIG";
+                    byte[] sig = signToken(kp.getPrivate(), reply.payload);
+                    sendFrame(transport, A_AUTH, AUTH_SIGNATURE, 0, sig);
+                    reply = readPacket(transport, timeoutMs);
+                } else {
                     if (!allowPrompt) {
                         return new ExecResult(false, true, transport.endpointLabel(),
                                 System.currentTimeMillis() - t0, null,
                                 "Approve debugging prompt on target phone ('Always allow' -> Allow).");
                     }
+                    stage = "AUTH_PUBKEY";
                     sentPubKey = true;
                     byte[] pub = encodePublicKey((RSAPublicKey) kp.getPublic());
-                    writePacket(transport, A_AUTH, AUTH_RSAPUBLICKEY, 0, pub);
+                    sendFrame(transport, A_AUTH, AUTH_RSAPUBLICKEY, 0, pub);
                     reply = readPacket(transport, Math.max(timeoutMs, 25000));
                 }
             }
@@ -113,9 +120,10 @@ public final class AdbProtocol {
             if (reply.command != A_CNXN) {
                 return new ExecResult(false, false, transport.endpointLabel(),
                         System.currentTimeMillis() - t0, null,
-                        "Target ADB rejected handshake (cmd=0x" + Integer.toHexString(reply.command) + ")");
+                        "[" + stage + "] Target ADB rejected handshake (cmd=0x" + Integer.toHexString(reply.command) + ")");
             }
 
+            stage = "STREAM";
             byte[] outBytes = runStream(transport, serviceCmd, timeoutMs);
             return new ExecResult(true, false, transport.endpointLabel(),
                     System.currentTimeMillis() - t0, outBytes, "OK");
@@ -124,13 +132,13 @@ public final class AdbProtocol {
             String msg = ioe.getMessage() != null ? ioe.getMessage() : ioe.getClass().getSimpleName();
             if (sentPubKey && msg.toLowerCase().contains("timeout")) {
                 return new ExecResult(false, true, transport.endpointLabel(), dt, null,
-                        "Waiting for confirmation on target phone: tap 'Allow' on debugging dialog.");
+                        "Waiting for confirmation on target phone: tap 'Allow' on debugging dialog, then retry.");
             }
-            return new ExecResult(false, false, transport.endpointLabel(), dt, null, msg);
+            return new ExecResult(false, false, transport.endpointLabel(), dt, null, "[" + stage + "] " + msg);
         } catch (Exception e) {
             return new ExecResult(false, false, transport.endpointLabel(),
                     System.currentTimeMillis() - t0, null,
-                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+                    "[" + stage + "] " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         } finally {
             transport.close();
         }
@@ -141,7 +149,7 @@ public final class AdbProtocol {
         if (nextLocalId > 100000) nextLocalId = 1;
         String svc = (serviceCmd.startsWith("shell:") || serviceCmd.startsWith("exec:") || serviceCmd.startsWith("tcpip:"))
                 ? serviceCmd : ("shell:" + serviceCmd);
-        writePacket(transport, A_OPEN, localId, 0, (svc + "\0").getBytes(StandardCharsets.UTF_8));
+        sendFrame(transport, A_OPEN, localId, 0, (svc + "\0").getBytes(StandardCharsets.UTF_8));
 
         ByteArrayOutputStream captured = new ByteArrayOutputStream();
         int remoteId = 0;
@@ -153,11 +161,11 @@ public final class AdbProtocol {
                 if (pkt.arg1 == localId) {
                     remoteId = pkt.arg0;
                     if (pkt.payload.length > 0) captured.write(pkt.payload);
-                    writePacket(transport, A_OKAY, localId, remoteId, null);
+                    sendFrame(transport, A_OKAY, localId, remoteId, null);
                 }
             } else if (pkt.command == A_CLSE) {
                 if (pkt.arg1 == localId || (remoteId != 0 && pkt.arg0 == remoteId)) {
-                    writePacket(transport, A_CLSE, localId, remoteId != 0 ? remoteId : pkt.arg0, null);
+                    sendFrame(transport, A_CLSE, localId, remoteId != 0 ? remoteId : pkt.arg0, null);
                     break;
                 }
             }
@@ -173,14 +181,13 @@ public final class AdbProtocol {
         }
     }
 
-    private static void writePacket(Transport t, int cmd, int arg0, int arg1, byte[] payload) throws IOException {
+    private static void sendFrame(Transport t, int cmd, int arg0, int arg1, byte[] payload) throws IOException {
         byte[] data = payload != null ? payload : new byte[0];
         int sum = 0;
         for (byte b : data) sum += (b & 0xFF);
-        ByteBuffer frame = ByteBuffer.allocate(24 + data.length).order(ByteOrder.LITTLE_ENDIAN);
-        frame.putInt(cmd).putInt(arg0).putInt(arg1).putInt(data.length).putInt(sum).putInt(cmd ^ 0xFFFFFFFF);
-        if (data.length > 0) frame.put(data);
-        t.write(frame.array());
+        ByteBuffer hdr = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+        hdr.putInt(cmd).putInt(arg0).putInt(arg1).putInt(data.length).putInt(sum).putInt(cmd ^ 0xFFFFFFFF);
+        t.writePacket(hdr.array(), data);
     }
 
     private static AdbPacket readPacket(Transport t, int timeoutMs) throws IOException {
