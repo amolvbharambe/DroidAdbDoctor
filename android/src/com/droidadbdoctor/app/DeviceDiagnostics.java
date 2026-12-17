@@ -154,7 +154,7 @@ public final class DeviceDiagnostics {
                 + "echo dns_host=$(settings get global private_dns_specifier 2>/dev/null);"
                 + "echo vpn=$(ip link show 2>/dev/null | grep -E 'tun[0-9]|ppp[0-9]');"
                 + "echo '@@LOGCAT@@';"
-                + "logcat -d -t " + maxLogLines + " 2>/dev/null | grep -iE 'Provisioning|VoltronMP|clouddpc|DevicePolicy|UserManager|ManagedProvisioning|CreateManagedProfile|RollbackWorker|ServiceSpecificException|canAddMoreUsers|User limit' | tail -n 80";
+                + "logcat -d -t " + maxLogLines + " 2>/dev/null | grep -iE 'Provisioning|VoltronMP|clouddpc|DevicePolicy|UserManager|ManagedProvisioning|CreateManagedProfile|RollbackWorker|ServiceSpecificException|canAddMoreUsers|User limit' | grep -vE '[VDIWEFA][/ ]+adbd' | tail -n 80";
     }
 
     public static Report parseRemoteShellOutput(String endpointLabel, String rawOutput) {
@@ -286,7 +286,7 @@ public final class DeviceDiagnostics {
         List<String> errHits = new ArrayList<>();
         for (String line : safe(sec.get("LOGCAT")).split("\n")) {
             String clean = redactSensitive(line.trim());
-            if (clean.isEmpty()) continue;
+            if (clean.isEmpty() || isSelfAdbEcho(clean)) continue;
             logs.add(clean);
             if (clean.contains("ProvisioningException") || clean.contains("DPM_PRECONDITION")
                     || clean.contains("result: 11") || clean.contains("CreateManagedProfileTask failed")
@@ -312,6 +312,11 @@ public final class DeviceDiagnostics {
 
         String export = buildExportText(endpointLabel, deviceSummary, maxUsersLine, users, findings, logs);
         return new Report(false, endpointLabel, deviceSummary, maxUsersLine, users, findings, logs, export);
+    }
+
+    private static boolean isSelfAdbEcho(String line) {
+        if (line.contains("logcat -d -t")) return true;
+        return line.matches(".*(?:^|\\s)[VDIWEFA][/ ]+adbd(?:\\(\\d+\\))?\\s*:.*");
     }
 
     public static Report runLocalQuickCheck(Context ctx) {

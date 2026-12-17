@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # DroidAdbDoctor CLI (dad.sh)
-# Version: 1.0.1 | Build: 2
+# Version: 1.0.2 | Build: 3
 # Purpose: Open-source Mac Terminal tool for ADB pairing, connecting, and
 #          diagnosing AOSP multi-user, ManagedProvisioning, OEM clone slots,
 #          and device-policy readiness across Android brands.
@@ -10,8 +10,8 @@
 set -euo pipefail
 
 APP_NAME="DroidAdbDoctor CLI"
-VERSION_NAME="1.0.1"
-BUILD_NUM="2"
+VERSION_NAME="1.0.2"
+BUILD_NUM="3"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 find_adb() {
@@ -308,7 +308,7 @@ cmd_check() {
 
     printf "%s[5/5] Recent Provisioning Logcat Hits (Redacted)%s\n" "$C_BOLD" "$C_RST"
     local hits
-    hits="$(adb_target shell "logcat -d -t 2500 2>/dev/null | grep -iE 'ProvisioningException|DPM_PRECONDITION|CreateManagedProfile|VoltronMP|RollbackWorker|ServiceSpecificException|canAddMoreUsers' | tail -n 15" | tr -d '\r' || true)"
+    hits="$(adb_target shell "logcat -d -t 2500 2>/dev/null | grep -iE 'ProvisioningException|DPM_PRECONDITION|CreateManagedProfile|VoltronMP|RollbackWorker|ServiceSpecificException|canAddMoreUsers' | grep -vE '[VDIWEFA][/ ]+adbd' | tail -n 15" | tr -d '\r' || true)"
     if [ -n "$hits" ]; then
         fail "Provisioning errors detected:"
         printf "%s\n" "$hits" | sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[REDACTED_EMAIL]/g; s/RefreshToken=[^, }]+/RefreshToken=[REDACTED]/g; s/^/  /'
@@ -321,7 +321,7 @@ cmd_logs() {
     local lines="${1:-2500}"
     resolve_serial
     print_header
-    adb_target shell "logcat -d -t $lines 2>/dev/null | grep -iE 'Provisioning|VoltronMP|clouddpc|DevicePolicy|UserManager|ManagedProvisioning|CreateManagedProfile|RollbackWorker' | tail -n 80" | tr -d '\r' | sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[REDACTED_EMAIL]/g; s/RefreshToken=[^, }]+/RefreshToken=[REDACTED]/g' || true
+    adb_target shell "logcat -d -t $lines 2>/dev/null | grep -iE 'Provisioning|VoltronMP|clouddpc|DevicePolicy|UserManager|ManagedProvisioning|CreateManagedProfile|RollbackWorker' | grep -vE '[VDIWEFA][/ ]+adbd' | tail -n 80" | tr -d '\r' | sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[REDACTED_EMAIL]/g; s/RefreshToken=[^, }]+/RefreshToken=[REDACTED]/g' || true
 }
 
 cmd_remove_stuck() {

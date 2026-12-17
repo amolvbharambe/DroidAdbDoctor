@@ -168,8 +168,8 @@ public class MainActivity extends Activity {
         String badge = "v" + vName + " (Build " + vCode + ")";
         tvAppVersion.setText(badge + " • Open-Source ADB & Local Tool");
         tvAboutDetails.setText("Version: " + badge
-                + "\nRecent Changes: USB-C OTG ADB, Wi-Fi TCP (:5555/IP:Port), Local Quick Check, Per-Brand Guides, Guided Auto-Fix, AMOLED True Black."
-                + "\nVersion History: v1.0.0 (Build 1) — Initial Release."
+                + "\nRecent Changes: Filtered adbd command-echo lines from logcat diagnostics; USB-C OTG FunctionFS framing + 16KB buffer + ZLP fix; Wi-Fi TCP, Local Quick Check, Guided Auto-Fix, AMOLED True Black."
+                + "\nVersion History: v1.0.2 (Build 3) — Logcat adbd echo filter | v1.0.1 (Build 2) — USB-C OTG fix | v1.0.0 (Build 1) — Initial Release."
                 + "\nMIT Open-Source — authorized devices only.");
     }
 

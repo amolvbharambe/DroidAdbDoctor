@@ -249,7 +249,7 @@ final class AdbRunner: @unchecked Sendable {
         echo "dns_host=$(settings get global private_dns_specifier 2>/dev/null)";
         echo "vpn=$(ip link show 2>/dev/null | grep -E 'tun[0-9]|ppp[0-9]' || true)";
         echo "@@LOGCAT@@";
-        logcat -d -t \(maxLogLines) 2>/dev/null | grep -iE 'Provisioning|VoltronMP|clouddpc|DevicePolicy|UserManager|ManagedProvisioning|CreateManagedProfile|RollbackWorker|ServiceSpecificException|canAddMoreUsers|User limit' | tail -n 100 || true;
+        logcat -d -t \(maxLogLines) 2>/dev/null | grep -iE 'Provisioning|VoltronMP|clouddpc|DevicePolicy|UserManager|ManagedProvisioning|CreateManagedProfile|RollbackWorker|ServiceSpecificException|canAddMoreUsers|User limit' | grep -vE '[VDIWEFA][/ ]+adbd' | tail -n 100 || true;
         echo "@@END@@"
         """
 
@@ -500,14 +500,16 @@ final class AdbRunner: @unchecked Sendable {
         let rawLogs = (sections["LOGCAT"] ?? "")
             .components(separatedBy: .newlines)
             .map { redactSensitive($0.trimmingCharacters(in: .newlines)) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.isEmpty && !isSelfAdbEcho($0) }
 
-        let logErrors = rawLogs.filter {
-            $0.contains("ProvisioningException") ||
-            $0.contains("DPM_PRECONDITION") ||
-            $0.contains("result: 11") ||
-            $0.contains("CreateManagedProfileTask failed") ||
-            $0.contains("ServiceSpecificException")
+        let logErrors = rawLogs.filter { line in
+            !isSelfAdbEcho(line) && (
+                line.contains("ProvisioningException") ||
+                line.contains("DPM_PRECONDITION") ||
+                line.contains("result: 11") ||
+                line.contains("CreateManagedProfileTask failed") ||
+                line.contains("ServiceSpecificException")
+            )
         }
         if !logErrors.isEmpty {
             let hasCode11 = logErrors.contains { $0.contains("result: 11") }
@@ -630,6 +632,11 @@ final class AdbRunner: @unchecked Sendable {
             }
         }
         return result
+    }
+
+    private func isSelfAdbEcho(_ line: String) -> Bool {
+        if line.contains("logcat -d -t") { return true }
+        return line.range(of: "(^|\\s)[VDIWEFA][/ ]+adbd(?:\\(\\d+\\))?\\s*:", options: .regularExpression) != nil
     }
 
     private func extractSnippet(_ text: String, matching needle: String) -> String {

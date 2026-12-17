@@ -245,6 +245,12 @@ enum AppMetadata {
     static let githubRepoURL = "https://github.com/amolvbharambe/DroidAdbDoctor"
     static let versionHistory: [VersionHistoryItem] = [
         VersionHistoryItem(
+            version: "1.0.2",
+            build: "3",
+            date: "2026-12-17",
+            notes: "Filtered adbd shell command-echo lines from logcat diagnostics so the tool never flags its own 'logcat -d -t ... ServiceSpecificException' command string as a provisioning failure."
+        ),
+        VersionHistoryItem(
             version: "1.0.1",
             build: "2",
             date: "2026-12-17",
