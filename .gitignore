@@ -1,0 +1,16 @@
+.DS_Store
+*.apk
+*.apk.idsig
+*.dmg
+*.app/
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+.build_cache/
+build/
+gen/
+bin/
+obj/
+DroidAdbDoctor_Report_*.txt
