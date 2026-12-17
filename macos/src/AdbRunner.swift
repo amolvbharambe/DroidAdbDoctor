@@ -9,6 +9,38 @@ struct AdbCmdOutput {
     }
 }
 
+enum AdbDiagnosticError: LocalizedError {
+    case adbNotFound
+    case deviceNotReady(serial: String, state: String, detail: String)
+    case shellFailed(serial: String, exitCode: Int32, detail: String)
+    case incompleteOutput(serial: String, detail: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .adbNotFound:
+            return "adb binary was not found on this Mac. Install with: brew install --cask android-platform-tools"
+        case .deviceNotReady(let serial, let state, let detail):
+            let s = state.lowercased()
+            if s.contains("unauthorized") || detail.lowercased().contains("unauthorized") {
+                return "Device '\(serial)' is UNAUTHORIZED. Unlock the phone screen, tap 'Allow USB debugging' (check 'Always allow'), click Refresh Devices, then Run Check."
+            }
+            if s.contains("offline") || detail.lowercased().contains("offline") {
+                return "Device '\(serial)' is OFFLINE. Unplug/replug the cable or toggle USB/Wireless Debugging off and on, then click Refresh Devices."
+            }
+            let extra = detail.isEmpty ? (state.isEmpty ? "not connected" : state) : detail
+            return "Device '\(serial)' is not ready (\(extra)). Click Refresh Devices and confirm it shows state 'device'."
+        case .shellFailed(let serial, let code, let detail):
+            let snippet = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if code == 124 {
+                return "ADB diagnostic script timed out on '\(serial)'. Check USB cable/Wi-Fi signal or raise ADB Timeout in Settings. Detail: \(snippet)"
+            }
+            return "ADB command failed on '\(serial)' (exit \(code)): \(snippet.isEmpty ? "no output returned" : snippet)"
+        case .incompleteOutput(let serial, let detail):
+            return "ADB returned incomplete diagnostic data for '\(serial)'. No fake report generated. Detail: \(detail)"
+        }
+    }
+}
+
 final class AdbRunner: @unchecked Sendable {
     static let shared = AdbRunner()
     private init() {}
@@ -44,23 +76,48 @@ final class AdbRunner: @unchecked Sendable {
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
 
+        var env = ProcessInfo.processInfo.environment
+        let homeDir = NSHomeDirectory()
+        if env["HOME"]?.isEmpty ?? true { env["HOME"] = homeDir }
+        let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        let extraBins = "/opt/homebrew/bin:/usr/local/bin:\(homeDir)/Library/Android/sdk/platform-tools"
+        if !basePath.contains("/opt/homebrew/bin") {
+            env["PATH"] = "\(extraBins):\(basePath)"
+        }
+        proc.environment = env
+
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
+        let dataLock = NSLock()
         var outData = Data()
         var errData = Data()
         let group = DispatchGroup()
 
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let handle = outPipe.fileHandleForReading
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                dataLock.lock()
+                outData.append(chunk)
+                dataLock.unlock()
+            }
             group.leave()
         }
         group.enter()
         DispatchQueue.global(qos: .utility).async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let handle = errPipe.fileHandleForReading
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                dataLock.lock()
+                errData.append(chunk)
+                dataLock.unlock()
+            }
             group.leave()
         }
 
@@ -70,20 +127,30 @@ final class AdbRunner: @unchecked Sendable {
             return AdbCmdOutput(exitCode: 1, stdout: "", stderr: error.localizedDescription)
         }
 
+        let effectiveTimeout = max(2, timeoutSeconds)
         let waitSem = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in waitSem.signal() }
-        if waitSem.wait(timeout: .now() + .seconds(max(2, timeoutSeconds))) == .timedOut {
+        if waitSem.wait(timeout: .now() + .seconds(effectiveTimeout)) == .timedOut {
             proc.terminate()
             _ = waitSem.wait(timeout: .now() + .seconds(1))
-            return AdbCmdOutput(exitCode: 124, stdout: "", stderr: "Command timed out after \(timeoutSeconds)s")
+            _ = group.wait(timeout: .now() + .seconds(1))
+            dataLock.lock()
+            let partialOut = String(data: outData, encoding: .utf8) ?? ""
+            let partialErr = String(data: errData, encoding: .utf8) ?? ""
+            dataLock.unlock()
+            let timeoutMsg = "Command timed out after \(effectiveTimeout)s"
+            let combinedErr = partialErr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? timeoutMsg
+                : "\(timeoutMsg) (\(partialErr.trimmingCharacters(in: .whitespacesAndNewlines)))"
+            return AdbCmdOutput(exitCode: 124, stdout: partialOut, stderr: combinedErr)
         }
 
         _ = group.wait(timeout: .now() + .seconds(2))
-        return AdbCmdOutput(
-            exitCode: proc.terminationStatus,
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? ""
-        )
+        dataLock.lock()
+        let outStr = String(data: outData, encoding: .utf8) ?? ""
+        let errStr = String(data: errData, encoding: .utf8) ?? ""
+        dataLock.unlock()
+        return AdbCmdOutput(exitCode: proc.terminationStatus, stdout: outStr, stderr: errStr)
     }
 
     func listDevices(timeoutSeconds: Int) async -> (devices: [AdbDeviceItem], mdnsServices: [String], adbPath: String?) {
@@ -134,30 +201,43 @@ final class AdbRunner: @unchecked Sendable {
         return ("TCP :\(port) enabled. Connect using adb connect <PHONE_IP>:\(port)", nil)
     }
 
-    func runFullDiagnostic(serial: String, timeoutSeconds: Int, maxLogLines: Int) async -> DiagnosticReport {
+    func runFullDiagnostic(serial: String, timeoutSeconds: Int, maxLogLines: Int) async throws -> DiagnosticReport {
+        guard locateAdb() != nil else {
+            throw AdbDiagnosticError.adbNotFound
+        }
+
+        let stateRes = await runAdb(["-s", serial, "get-state"], timeoutSeconds: 8)
+        let devState = stateRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard stateRes.exitCode == 0, devState == "device" else {
+            throw AdbDiagnosticError.deviceNotReady(serial: serial, state: devState, detail: stateRes.combined)
+        }
+
         let script = """
         echo "@@PROPS@@";
-        getprop ro.product.manufacturer;
-        getprop ro.product.brand;
-        getprop ro.product.model;
-        getprop ro.build.version.release;
-        getprop ro.build.version.sdk;
-        getprop ro.build.display.id;
+        echo "mfr=$(getprop ro.product.manufacturer 2>/dev/null)";
+        echo "brand=$(getprop ro.product.brand 2>/dev/null)";
+        echo "model=$(getprop ro.product.model 2>/dev/null)";
+        echo "rel=$(getprop ro.build.version.release 2>/dev/null)";
+        echo "sdk=$(getprop ro.build.version.sdk 2>/dev/null)";
+        echo "disp=$(getprop ro.build.display.id 2>/dev/null)";
         echo "@@USERS_LIST@@";
-        pm list users 2>/dev/null;
-        pm get-max-users 2>/dev/null;
+        pm list users 2>/dev/null || true;
+        pm get-max-users 2>/dev/null || true;
         echo "@@DUMPSYS_USER@@";
-        dumpsys user 2>/dev/null;
+        dumpsys user 2>/dev/null || true;
         echo "@@DUMPSYS_DPM@@";
-        dumpsys device_policy 2>/dev/null | head -n 160;
+        dumpsys device_policy 2>/dev/null | head -n 160 || true;
         echo "@@PKGS_ALL@@";
-        pm list packages --user 0 2>/dev/null;
+        PKGS=$(pm list packages --user 0 2>/dev/null || true);
+        printf "%s\\n" "$PKGS";
         echo "@@PKGS_DIS@@";
-        pm list packages -d --user 0 2>/dev/null;
+        pm list packages -d --user 0 2>/dev/null || true;
         echo "@@PKGS_VER@@";
         for p in com.android.managedprovisioning com.google.android.apps.work.clouddpc com.afwsamples.testdpc com.google.android.gms; do
-          v=$(dumpsys package "$p" 2>/dev/null | grep -m1 'versionName=');
-          [ -n "$v" ] && echo "$p|$v";
+          if printf "%s\\n" "$PKGS" | grep -qx "package:$p"; then
+            v=$(dumpsys package "$p" 2>/dev/null | grep 'versionName=' | head -n 1);
+            [ -n "$v" ] && echo "$p|$v";
+          fi;
         done;
         echo "@@SETTINGS@@";
         echo "dev_prov=$(settings get global device_provisioned 2>/dev/null)";
@@ -167,28 +247,63 @@ final class AdbRunner: @unchecked Sendable {
         echo "dev_opts=$(settings get global development_settings_enabled 2>/dev/null)";
         echo "dns_mode=$(settings get global private_dns_mode 2>/dev/null)";
         echo "dns_host=$(settings get global private_dns_specifier 2>/dev/null)";
-        echo "vpn=$(ip link show 2>/dev/null | grep -E 'tun[0-9]|ppp[0-9]')";
+        echo "vpn=$(ip link show 2>/dev/null | grep -E 'tun[0-9]|ppp[0-9]' || true)";
         echo "@@LOGCAT@@";
-        logcat -d -t \(maxLogLines) 2>/dev/null | grep -iE 'Provisioning|VoltronMP|clouddpc|DevicePolicy|UserManager|ManagedProvisioning|CreateManagedProfile|RollbackWorker|ServiceSpecificException|canAddMoreUsers|User limit' | tail -n 100
+        logcat -d -t \(maxLogLines) 2>/dev/null | grep -iE 'Provisioning|VoltronMP|clouddpc|DevicePolicy|UserManager|ManagedProvisioning|CreateManagedProfile|RollbackWorker|ServiceSpecificException|canAddMoreUsers|User limit' | tail -n 100 || true;
+        echo "@@END@@"
         """
 
-        let res = await runAdb(["-s", serial, "shell", script], timeoutSeconds: max(timeoutSeconds, 15))
+        let res = await runAdb(["-s", serial, "shell", script], timeoutSeconds: max(timeoutSeconds, 30))
+        if res.exitCode != 0 {
+            let errDetail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? String(res.stdout.prefix(300))
+                : res.combined
+            throw AdbDiagnosticError.shellFailed(serial: serial, exitCode: res.exitCode, detail: errDetail)
+        }
+
         let sections = splitSections(res.stdout)
+        guard let propsRaw = sections["PROPS"],
+              let usersRaw = sections["USERS_LIST"],
+              res.stdout.contains("@@END@@") else {
+            let preview = String(res.stdout.prefix(240)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = res.stderr.isEmpty ? (preview.isEmpty ? "empty stdout" : preview) : res.stderr
+            throw AdbDiagnosticError.incompleteOutput(serial: serial, detail: detail)
+        }
 
-        let props = (sections["PROPS"] ?? "").components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        let mfr = props.count > 0 ? props[0] : "Unknown"
-        let brand = props.count > 1 ? props[1] : ""
-        let model = props.count > 2 ? props[2] : serial
-        let androidRel = props.count > 3 ? props[3] : "?"
-        let sdk = props.count > 4 ? props[4] : "?"
-        let displayId = props.count > 5 ? props[5] : ""
+        var propsMap: [String: String] = [:]
+        for line in propsRaw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = trimmed.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                propsMap[String(parts[0])] = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let mfr = (propsMap["mfr"]?.isEmpty == false) ? propsMap["mfr"]! : "Unknown"
+        let brand = propsMap["brand"] ?? ""
+        let model = (propsMap["model"]?.isEmpty == false) ? propsMap["model"]! : serial
+        let androidRel = (propsMap["rel"]?.isEmpty == false) ? propsMap["rel"]! : "?"
+        let sdk = (propsMap["sdk"]?.isEmpty == false) ? propsMap["sdk"]! : "?"
+        let displayId = propsMap["disp"] ?? ""
 
-        let usersRaw = sections["USERS_LIST"] ?? ""
+        if mfr == "Unknown" && brand.isEmpty && androidRel == "?" && sdk == "?" {
+            throw AdbDiagnosticError.incompleteOutput(serial: serial, detail: "Device properties returned empty values.")
+        }
+
         let maxUsersLine = usersRaw.components(separatedBy: .newlines).first { $0.contains("Maximum") } ?? "Unknown"
         let dumpsysUser = sections["DUMPSYS_USER"] ?? ""
         let dumpsysDpm = sections["DUMPSYS_DPM"] ?? ""
-        let pkgsAll = Set((sections["PKGS_ALL"] ?? "").components(separatedBy: .newlines).map { $0.replacingOccurrences(of: "package:", with: "").trimmingCharacters(in: .whitespacesAndNewlines) })
-        let pkgsDis = Set((sections["PKGS_DIS"] ?? "").components(separatedBy: .newlines).map { $0.replacingOccurrences(of: "package:", with: "").trimmingCharacters(in: .whitespacesAndNewlines) })
+        let pkgsAll = Set(
+            (sections["PKGS_ALL"] ?? "")
+                .components(separatedBy: .newlines)
+                .map { $0.replacingOccurrences(of: "package:", with: "").trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        let pkgsDis = Set(
+            (sections["PKGS_DIS"] ?? "")
+                .components(separatedBy: .newlines)
+                .map { $0.replacingOccurrences(of: "package:", with: "").trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
 
         var pkgVersions: [String: String] = [:]
         for line in (sections["PKGS_VER"] ?? "").components(separatedBy: .newlines) {
@@ -284,42 +399,53 @@ final class AdbRunner: @unchecked Sendable {
             ("com.google.android.gms", "Google Play Services", true)
         ]
 
-        for (pkg, label, isRequired) in criticalPkgs {
-            let installed = pkgsAll.contains(pkg)
-            let disabled = pkgsDis.contains(pkg)
-            let ver = pkgVersions[pkg] ?? ""
+        if pkgsAll.isEmpty {
+            findings.append(DiagnosticFinding(
+                severity: .warn, category: "Packages",
+                title: "Package Manager Query Empty or Restricted",
+                plainEnglish: "pm list packages --user 0 returned 0 packages. On some Oppo/OnePlus/Vivo devices, turn ON 'Disable permission monitoring' or 'USB debugging (Security settings)' in Developer options.",
+                technicalDetail: "pkgsAll.count == 0",
+                suggestedTerminalCommand: "adb -s \(serial) shell pm list packages --user 0 | head -n 10",
+                repairAction: nil, helpTopicKey: "mdm_packages"
+            ))
+        } else {
+            for (pkg, label, isRequired) in criticalPkgs {
+                let installed = pkgsAll.contains(pkg)
+                let disabled = pkgsDis.contains(pkg)
+                let ver = pkgVersions[pkg] ?? ""
 
-            if installed && disabled {
-                findings.append(DiagnosticFinding(
-                    severity: .fail, category: "Packages",
-                    title: "\(label) is Disabled",
-                    plainEnglish: "\(pkg) is disabled on User 0. Re-enable it so provisioning can run.",
-                    technicalDetail: ver.isEmpty ? pkg : "\(pkg) (\(ver))",
-                    suggestedTerminalCommand: "adb -s \(serial) shell pm enable --user 0 \(pkg)",
-                    repairAction: .restorePackage(packageName: pkg),
-                    helpTopicKey: "mdm_packages"
-                ))
-            } else if !installed && isRequired {
-                findings.append(DiagnosticFinding(
-                    severity: .fail, category: "Packages",
-                    title: "\(label) Missing on User 0",
-                    plainEnglish: "Required system component \(pkg) is missing/uninstalled for User 0.",
-                    technicalDetail: pkg,
-                    suggestedTerminalCommand: "adb -s \(serial) shell cmd package install-existing --user 0 \(pkg)",
-                    repairAction: .restorePackage(packageName: pkg),
-                    helpTopicKey: "mdm_packages"
-                ))
-            } else if installed {
-                let canClear = (pkg == "com.google.android.apps.work.clouddpc" || pkg == "com.afwsamples.testdpc")
-                findings.append(DiagnosticFinding(
-                    severity: .ok, category: "Packages",
-                    title: "\(label) Ready",
-                    plainEnglish: "Installed and enabled on User 0.",
-                    technicalDetail: ver.isEmpty ? pkg : "\(pkg) (\(ver))",
-                    suggestedTerminalCommand: canClear ? "adb -s \(serial) shell pm clear \(pkg)" : nil,
-                    repairAction: canClear ? .clearDpcCache(packageName: pkg) : nil,
-                    helpTopicKey: canClear ? "reset_dpc" : "mdm_packages"
-                ))
+                if installed && disabled {
+                    findings.append(DiagnosticFinding(
+                        severity: .fail, category: "Packages",
+                        title: "\(label) is Disabled",
+                        plainEnglish: "\(pkg) is disabled on User 0. Re-enable it so provisioning can run.",
+                        technicalDetail: ver.isEmpty ? pkg : "\(pkg) (\(ver))",
+                        suggestedTerminalCommand: "adb -s \(serial) shell pm enable --user 0 \(pkg)",
+                        repairAction: .restorePackage(packageName: pkg),
+                        helpTopicKey: "mdm_packages"
+                    ))
+                } else if !installed && isRequired {
+                    findings.append(DiagnosticFinding(
+                        severity: .fail, category: "Packages",
+                        title: "\(label) Missing on User 0",
+                        plainEnglish: "Required system component \(pkg) is missing/uninstalled for User 0.",
+                        technicalDetail: pkg,
+                        suggestedTerminalCommand: "adb -s \(serial) shell cmd package install-existing --user 0 \(pkg)",
+                        repairAction: .restorePackage(packageName: pkg),
+                        helpTopicKey: "mdm_packages"
+                    ))
+                } else if installed {
+                    let canClear = (pkg == "com.google.android.apps.work.clouddpc" || pkg == "com.afwsamples.testdpc")
+                    findings.append(DiagnosticFinding(
+                        severity: .ok, category: "Packages",
+                        title: "\(label) Ready",
+                        plainEnglish: "Installed and enabled on User 0.",
+                        technicalDetail: ver.isEmpty ? pkg : "\(pkg) (\(ver))",
+                        suggestedTerminalCommand: canClear ? "adb -s \(serial) shell pm clear \(pkg)" : nil,
+                        repairAction: canClear ? .clearDpcCache(packageName: pkg) : nil,
+                        helpTopicKey: canClear ? "reset_dpc" : "mdm_packages"
+                    ))
+                }
             }
         }
 

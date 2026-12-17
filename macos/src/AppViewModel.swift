@@ -41,6 +41,7 @@ final class AppViewModel: ObservableObject {
     @Published var statusIsError: Bool = false
 
     @Published var report: DiagnosticReport?
+    @Published var lastDiagnosticError: String?
     @Published var logFilter: String = ""
     @Published var wizardIndex: Int = 0
     @Published var pendingRepair: RepairAction?
@@ -64,6 +65,8 @@ final class AppViewModel: ObservableObject {
     }
 
     var themeColors: ThemeColors { ThemeColors(themeMode: themeMode) }
+    var selectedDevice: AdbDeviceItem? { devices.first(where: { $0.serial == selectedSerial }) }
+    var isSelectedDeviceAuthorized: Bool { selectedDevice?.isAuthorized ?? false }
     var actionableFindings: [DiagnosticFinding] { (report?.findings ?? []).filter { $0.severity != .ok } }
     var filteredLogLines: [String] {
         let lines = report?.filteredLogs ?? []
@@ -97,6 +100,8 @@ final class AppViewModel: ObservableObject {
                 self.setStatus("adb binary not found on this Mac. Install android-platform-tools.", isError: true)
             } else if res.devices.isEmpty {
                 self.setStatus("No devices connected yet. Plug in USB or Pair/Connect wirelessly.")
+            } else if let sel = self.selectedDevice, !sel.isAuthorized {
+                self.setStatus("Selected device \(sel.serial) is '\(sel.state)'. Unlock the phone and tap 'Allow USB debugging', then click Refresh.", isError: true)
             } else {
                 self.setStatus("Found \(res.devices.count) device(s). Selected: \(self.selectedSerial)")
             }
@@ -164,16 +169,43 @@ final class AppViewModel: ObservableObject {
     }
 
     func runDiagnostics() {
-        guard !selectedSerial.isEmpty else { setStatus("Connect and select an authorized phone first.", isError: true); return }
+        guard !selectedSerial.isEmpty else {
+            setStatus("Connect and select an authorized phone first.", isError: true)
+            return
+        }
+        if let dev = selectedDevice, !dev.isAuthorized {
+            let msg = "Device '\(dev.serial)' is in state '\(dev.state)' instead of 'device'. Unlock the phone, tap 'Allow USB debugging', click Refresh Devices, then Run Check."
+            lastDiagnosticError = msg
+            selectedTab = .diagnostics
+            setStatus(msg, isError: true)
+            return
+        }
+        let targetSerial = selectedSerial
+        lastDiagnosticError = nil
         isBusy = true
-        setStatus("Running AOSP multi-user & provisioning diagnostics on \(selectedSerial)...")
+        setStatus("Running AOSP multi-user & provisioning diagnostics on \(targetSerial)...")
         Task {
-            let r = await AdbRunner.shared.runFullDiagnostic(serial: selectedSerial, timeoutSeconds: adbTimeoutSeconds, maxLogLines: maxLogLines)
-            self.report = r
-            self.wizardIndex = 0
-            self.selectedTab = .diagnostics
-            self.isBusy = false
-            self.setStatus("Scan complete on \(r.brand) \(r.model): \(r.failCount) failure(s), \(r.warnCount) warning(s).")
+            do {
+                let r = try await AdbRunner.shared.runFullDiagnostic(
+                    serial: targetSerial,
+                    timeoutSeconds: adbTimeoutSeconds,
+                    maxLogLines: maxLogLines
+                )
+                self.lastDiagnosticError = nil
+                self.report = r
+                self.wizardIndex = 0
+                self.selectedTab = .diagnostics
+                self.isBusy = false
+                self.setStatus("Scan complete on \(r.brand) \(r.model): \(r.failCount) failure(s), \(r.warnCount) warning(s).")
+            } catch {
+                self.isBusy = false
+                self.lastDiagnosticError = error.localizedDescription
+                if self.report?.serial != targetSerial {
+                    self.report = nil
+                }
+                self.selectedTab = .diagnostics
+                self.setStatus(error.localizedDescription, isError: true)
+            }
         }
     }
 
@@ -203,7 +235,13 @@ final class AppViewModel: ObservableObject {
             let res = await AdbRunner.shared.executeRepair(serial: selectedSerial, action: action, timeoutSeconds: adbTimeoutSeconds)
             if res.exitCode == 0 {
                 self.setStatus("\(action.title) succeeded: \(res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)). Re-scanning...")
-                self.report = await AdbRunner.shared.runFullDiagnostic(serial: selectedSerial, timeoutSeconds: adbTimeoutSeconds, maxLogLines: maxLogLines)
+                do {
+                    self.report = try await AdbRunner.shared.runFullDiagnostic(serial: selectedSerial, timeoutSeconds: adbTimeoutSeconds, maxLogLines: maxLogLines)
+                    self.lastDiagnosticError = nil
+                } catch {
+                    self.lastDiagnosticError = error.localizedDescription
+                    self.setStatus("\(action.title) ran, but re-scan failed: \(error.localizedDescription)", isError: true)
+                }
             } else {
                 self.setStatus("\(action.title) failed: \(res.combined)", isError: true)
             }

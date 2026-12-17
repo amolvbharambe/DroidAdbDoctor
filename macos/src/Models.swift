@@ -245,6 +245,12 @@ enum AppMetadata {
     static let githubRepoURL = "https://github.com/amolvbharambe/DroidAdbDoctor"
     static let versionHistory: [VersionHistoryItem] = [
         VersionHistoryItem(
+            version: "1.0.1",
+            build: "2",
+            date: "2026-12-17",
+            notes: "Fixed Run Check showing empty 'Unknown' reports & false Missing Package failures on ADB errors/timeouts: added get-state preflight check, key=value prop parsing, POSIX shell compatibility (replaced grep -m1), 30s timeout floor, partial-output capture, real red error cards, and scrollable sidebar so Safety Mode never clips."
+        ),
+        VersionHistoryItem(
             version: "1.0.0",
             build: "1",
             date: "2026-12-17",

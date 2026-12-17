@@ -26,16 +26,16 @@ struct RootDashboardView: View {
             }
         }
         .preferredColorScheme(theme.preferredScheme)
-        .frame(minWidth: 960, minHeight: 680)
+        .frame(minWidth: 900, minHeight: 560)
         .onAppear { vm.refreshDevices() }
         .sheet(isPresented: $vm.showDangerSheet) { DangerConfirmSheet(vm: vm, theme: theme) }
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "stethoscope.circle.fill")
-                    .font(.system(size: 26))
+                    .font(.system(size: 24))
                     .foregroundStyle(.blue)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("DroidAdbDoctor").font(.headline)
@@ -44,48 +44,52 @@ struct RootDashboardView: View {
                 Spacer()
                 HelpPopoverButton("app_header")
             }
-            .padding(.bottom, 6)
+            .padding(12)
             Divider()
 
-            ForEach(MainTab.allCases) { tab in
-                Button { vm.selectedTab = tab } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: tab.systemImage).frame(width: 18)
-                        Text(tab.rawValue).font(.callout.weight(vm.selectedTab == tab ? .semibold : .regular))
-                        Spacer()
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(MainTab.allCases) { tab in
+                        Button { vm.selectedTab = tab } label: {
+                            HStack(spacing: 9) {
+                                Image(systemName: tab.systemImage).frame(width: 18)
+                                Text(tab.rawValue).font(.callout.weight(vm.selectedTab == tab ? .semibold : .regular))
+                                Spacer()
+                            }
+                            .padding(.vertical, 7).padding(.horizontal, 10)
+                            .background(vm.selectedTab == tab ? Color.blue.opacity(0.18) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.vertical, 8).padding(.horizontal, 10)
-                    .background(vm.selectedTab == tab ? Color.blue.opacity(0.18) : Color.clear)
+
+                    Divider().padding(.vertical, 4)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Safety Mode").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            HelpPopoverButton("safety_mode", iconSize: 12)
+                        }
+                        Picker("", selection: $vm.safetyMode) {
+                            ForEach(SafetyMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                        }.labelsHidden()
+                        Text(vm.safetyMode.shortSummary).font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .background(theme.canvasBackground.opacity(0.6))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.elevatedBorder, lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Developed By: \(AppMetadata.developerName)").font(.caption2).foregroundStyle(.secondary)
+                        Text("MIT Open-Source • Local ADB").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 4)
                 }
-                .buttonStyle(.plain)
+                .padding(12)
             }
-
-            Spacer()
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Safety Mode").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    HelpPopoverButton("safety_mode", iconSize: 12)
-                }
-                Picker("", selection: $vm.safetyMode) {
-                    ForEach(SafetyMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-                }.labelsHidden()
-                Text(vm.safetyMode.shortSummary).font(.caption2).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(10)
-            .background(theme.canvasBackground.opacity(0.6))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.elevatedBorder, lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Developed By: \(AppMetadata.developerName)").font(.caption2).foregroundStyle(.secondary)
-                Text("MIT Open-Source • Local ADB").font(.caption2).foregroundStyle(.secondary)
-            }
-            .padding(.top, 4)
         }
-        .padding(14)
     }
 
     private var topStatusBar: some View {
@@ -98,10 +102,12 @@ struct RootDashboardView: View {
             Text(vm.statusBanner).font(.callout).lineLimit(2).foregroundStyle(vm.statusIsError ? .red : .primary)
             Spacer()
             if !vm.selectedSerial.isEmpty {
-                Text("Target: \(vm.selectedSerial)")
+                let auth = vm.isSelectedDeviceAuthorized
+                Text(auth ? "Target: \(vm.selectedSerial)" : "Target: \(vm.selectedSerial) (\(vm.selectedDevice?.state ?? "not ready"))")
                     .font(.caption.monospaced())
                     .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(Color.blue.opacity(0.14)).clipShape(Capsule())
+                    .foregroundStyle(auth ? Color.primary : Color.orange)
+                    .background((auth ? Color.blue : Color.orange).opacity(0.14)).clipShape(Capsule())
             }
             Button { vm.runDiagnostics() } label: { Label("Run Check", systemImage: "play.fill") }
                 .buttonStyle(.borderedProminent)
@@ -206,6 +212,26 @@ struct DiagnosticsView: View {
     let theme: ThemeColors
 
     var body: some View {
+        if let err = vm.lastDiagnosticError {
+            SectionCard(title: "Diagnostic Scan Error (No Fake Report Shown)", icon: "exclamationmark.octagon.fill", helpKey: "run_check", theme: theme) {
+                Text(err)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !vm.selectedSerial.isEmpty {
+                    let testCmd = "adb -s \(vm.selectedSerial) get-state && adb -s \(vm.selectedSerial) shell getprop ro.product.model"
+                    HStack {
+                        Text(testCmd).font(.caption.monospaced()).padding(6).background(theme.canvasBackground).clipShape(RoundedRectangle(cornerRadius: 6))
+                        Button("Copy Terminal Test") { vm.copyToClipboard(testCmd) }.buttonStyle(.bordered)
+                    }
+                }
+                HStack {
+                    Button { vm.refreshDevices() } label: { Label("Refresh Devices", systemImage: "arrow.clockwise") }.disabled(vm.isBusy)
+                    Button { vm.runDiagnostics() } label: { Label("Retry Run Check", systemImage: "play.fill") }
+                        .buttonStyle(.borderedProminent).disabled(vm.selectedSerial.isEmpty || vm.isBusy)
+                }
+            }
+        }
         if let report = vm.report {
             SectionCard(title: "Device & User Summary", icon: "cpu", helpKey: "users_stuck", theme: theme) {
                 HStack(spacing: 18) {
